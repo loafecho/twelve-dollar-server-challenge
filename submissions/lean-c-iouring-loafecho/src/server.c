@@ -58,14 +58,27 @@ typedef struct {
 
 typedef struct { uint32_t slot, gen; size_t off, len; int close; } wspan_t;
 
-static struct io_uring ring;
+#define MAX_RINGS     6
+
+/* One io_uring with its own fixed-file table and provided-buffer ring. */
+typedef struct {
+    struct io_uring ring;
+    struct io_uring_buf_ring *br;
+    char    *bufbase;
+    int      use_bufring;
+    uint32_t tbl;           /* registered fixed-file table size */
+    uint32_t cap;           /* slots accepts may fill (tbl; lowered if the kernel ever says ENFILE) */
+    uint32_t used;          /* table slots taken: +1 at an accept CQE, -1 at its close_direct CQE */
+    uint32_t acc_inflight;  /* one-shot accepts in flight on this ring */
+    int      efd;           /* eventfd for the multi-ring wait, -1 until needed */
+} uring_t;
+
+static uring_t   R[MAX_RINGS];
+static int       nrings;
 static conn_t   *conns;
 static uint32_t  nconns;
 static uint32_t *dirty;  static uint32_t ndirty;
 static wspan_t  *wspans; static size_t nwspans, wspans_cap;
-static struct io_uring_buf_ring *br;
-static char     *bufbase;
-static int       use_bufring;
 static int       listen_fd;
 static db_t     *db;
 static hmac_key  jwt_key;
@@ -77,9 +90,10 @@ static unsigned long n_accept_err, n_nobufs;
 
 /* ------------------------------------------------------------------ util */
 
-static struct io_uring_sqe *get_sqe(void) {
-    struct io_uring_sqe *s = io_uring_get_sqe(&ring);
-    while (!s) { io_uring_submit(&ring); s = io_uring_get_sqe(&ring); }
+static struct io_uring_sqe *get_sqe(unsigned g) {
+    struct io_uring *u = &R[g].ring;
+    struct io_uring_sqe *s = io_uring_get_sqe(u);
+    while (!s) { io_uring_submit(u); s = io_uring_get_sqe(u); }
     return s;
 }
 
@@ -163,12 +177,12 @@ static void close_conn(uint32_t slot) {
     conn_t *c = &conns[slot];
     if (!c->open) return;
     c->open = 0;
-    if (io_uring_sq_space_left(&ring) < 2) io_uring_submit(&ring);
-    struct io_uring_sqe *s = get_sqe();
+    if (io_uring_sq_space_left(&R[0].ring) < 2) io_uring_submit(&R[0].ring);
+    struct io_uring_sqe *s = get_sqe(0);
     io_uring_prep_cancel_fd(s, (int)slot, IORING_ASYNC_CANCEL_ALL | IORING_ASYNC_CANCEL_FD_FIXED);
     s->flags |= IOSQE_IO_HARDLINK;
     io_uring_sqe_set_data64(s, mkud(UD_CANCEL, slot, c->gen));
-    s = get_sqe();
+    s = get_sqe(0);
     io_uring_prep_close_direct(s, slot);
     io_uring_sqe_set_data64(s, mkud(UD_CLOSE, slot, c->gen));
     /* A closed slot keeps no heap: drop the request and response buffers.
@@ -183,8 +197,8 @@ static void close_conn(uint32_t slot) {
 
 static void arm_recv(uint32_t slot) {
     conn_t *c = &conns[slot];
-    struct io_uring_sqe *s = get_sqe();
-    if (use_bufring) {
+    struct io_uring_sqe *s = get_sqe(0);
+    if (R[0].use_bufring) {
         io_uring_prep_recv_multishot(s, (int)slot, NULL, 0, 0);
         s->flags |= IOSQE_FIXED_FILE | IOSQE_BUFFER_SELECT;
         s->buf_group = 0;
@@ -196,14 +210,14 @@ static void arm_recv(uint32_t slot) {
 }
 
 static void arm_accept(void) {
-    struct io_uring_sqe *s = get_sqe();
+    struct io_uring_sqe *s = get_sqe(0);
     io_uring_prep_multishot_accept_direct(s, listen_fd, NULL, NULL, 0);
     io_uring_sqe_set_data64(s, mkud(UD_ACCEPT, 0, 0));
 }
 
 static void post_send(uint32_t slot) {
     conn_t *c = &conns[slot];
-    struct io_uring_sqe *s = get_sqe();
+    struct io_uring_sqe *s = get_sqe(0);
     io_uring_prep_send(s, (int)slot, c->snd + c->snd_off, c->snd_len - c->snd_off, MSG_NOSIGNAL);
     s->flags |= IOSQE_FIXED_FILE;
     io_uring_sqe_set_data64(s, mkud(UD_SEND, slot, c->gen));
@@ -550,9 +564,9 @@ static void on_data(uint32_t slot, const char *data, size_t n) {
 /* ------------------------------------------------------------ CQE dispatch */
 
 static inline void return_buf(unsigned bid) {
-    io_uring_buf_ring_add(br, bufbase + (size_t)bid * RECV_BUF_SZ, RECV_BUF_SZ, (unsigned short)bid,
+    io_uring_buf_ring_add(R[0].br, R[0].bufbase + (size_t)bid * RECV_BUF_SZ, RECV_BUF_SZ, (unsigned short)bid,
                           io_uring_buf_ring_mask(NBUFS), 0);
-    io_uring_buf_ring_advance(br, 1);
+    io_uring_buf_ring_advance(R[0].br, 1);
 }
 
 static void on_cqe(struct io_uring_cqe *cqe) {
@@ -566,7 +580,7 @@ static void on_cqe(struct io_uring_cqe *cqe) {
     case UD_ACCEPT:
         if (res >= 0) {
             if ((uint32_t)res >= nconns) {   /* cannot happen: table size == nconns */
-                struct io_uring_sqe *s = get_sqe();
+                struct io_uring_sqe *s = get_sqe(0);
                 io_uring_prep_close_direct(s, (unsigned)res);
                 io_uring_sqe_set_data64(s, mkud(UD_CLOSE, 0, 0));
             } else {
@@ -577,7 +591,7 @@ static void on_cqe(struct io_uring_cqe *cqe) {
                 /* A send still in flight when the previous connection on this
                  * slot closed left its buffer; that send is finished now. */
                 if (c->snd) { free(c->snd); c->snd = NULL; c->snd_cap = 0; }
-                if (!use_bufring && !c->rbuf) c->rbuf = xrealloc(NULL, RECV_BUF_SZ);
+                if (!R[0].use_bufring && !c->rbuf) c->rbuf = xrealloc(NULL, RECV_BUF_SZ);
                 arm_recv((uint32_t)res);
             }
         } else if (n_accept_err++ % 1000 == 0) {
@@ -593,9 +607,9 @@ static void on_cqe(struct io_uring_cqe *cqe) {
         int live = c->open && c->gen == gen;
         if (!live) { if (has_buf) return_buf(bid); return; }
         if (res > 0) {
-            on_data(slot, use_bufring ? bufbase + (size_t)bid * RECV_BUF_SZ : c->rbuf, (size_t)res);
+            on_data(slot, R[0].use_bufring ? R[0].bufbase + (size_t)bid * RECV_BUF_SZ : c->rbuf, (size_t)res);
             if (has_buf) return_buf(bid);
-            if (!use_bufring || !(cqe->flags & IORING_CQE_F_MORE)) arm_recv(slot);
+            if (!R[0].use_bufring || !(cqe->flags & IORING_CQE_F_MORE)) arm_recv(slot);
             return;
         }
         if (has_buf) return_buf(bid);
@@ -634,12 +648,13 @@ static void on_cqe(struct io_uring_cqe *cqe) {
 /* ------------------------------------------------------------------ setup */
 
 static void setup_bufring(void) {
+    uring_t *g = &R[0];
     size_t sz = (size_t)NBUFS * RECV_BUF_SZ;
-    bufbase = mmap(NULL, sz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if (bufbase == MAP_FAILED) { bufbase = NULL; goto fallback; }
+    g->bufbase = mmap(NULL, sz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (g->bufbase == MAP_FAILED) { g->bufbase = NULL; goto fallback; }
     int ret = 0;
-    br = io_uring_setup_buf_ring(&ring, NBUFS, 0, 0, &ret);
-    if (br) {
+    g->br = io_uring_setup_buf_ring(&g->ring, NBUFS, 0, 0, &ret);
+    if (g->br) {
         fprintf(stderr, "recv: provided buffer ring (%d x %d B)\n", NBUFS, RECV_BUF_SZ);
     } else if (ret == -EINVAL) {
         /* Retry once with a nonzero reserved field: some Ubuntu 6.8 kernels
@@ -654,29 +669,29 @@ static void setup_bufring(void) {
             memset(&reg, 0, sizeof reg);
             reg.ring_addr = (uint64_t)(uintptr_t)m; reg.ring_entries = NBUFS; reg.bgid = 0;
             reg.resv[0] = 1;
-            ret = io_uring_register_buf_ring(&ring, &reg, 0);
+            ret = io_uring_register_buf_ring(&g->ring, &reg, 0);
             if (ret == 0) {
-                br = m;
-                io_uring_buf_ring_init(br);
+                g->br = m;
+                io_uring_buf_ring_init(g->br);
                 fprintf(stderr, "recv: provided buffer ring (%d x %d B) after EINVAL retry with resv!=0 "
                         "(Launchpad #2162843 workaround)\n", NBUFS, RECV_BUF_SZ);
             } else munmap(m, rsz);
         }
     }
-    if (!br) {
+    if (!g->br) {
         fprintf(stderr, "recv: buffer ring unavailable (%s); falling back to per-connection %d B buffers\n",
                 strerror(-ret), RECV_BUF_SZ);
-        munmap(bufbase, sz); bufbase = NULL;
+        munmap(g->bufbase, sz); g->bufbase = NULL;
         goto fallback;
     }
     for (unsigned i = 0; i < NBUFS; i++)
-        io_uring_buf_ring_add(br, bufbase + (size_t)i * RECV_BUF_SZ, RECV_BUF_SZ, (unsigned short)i,
+        io_uring_buf_ring_add(g->br, g->bufbase + (size_t)i * RECV_BUF_SZ, RECV_BUF_SZ, (unsigned short)i,
                               io_uring_buf_ring_mask(NBUFS), (int)i);
-    io_uring_buf_ring_advance(br, NBUFS);
-    use_bufring = 1;
+    io_uring_buf_ring_advance(g->br, NBUFS);
+    g->use_bufring = 1;
     return;
 fallback:
-    use_bufring = 0;
+    g->use_bufring = 0;
 }
 
 static int open_listener(const char *host, const char *port) {
@@ -1130,21 +1145,23 @@ int main(int argc, char **argv) {
     memset(&pr, 0, sizeof pr);
     pr.flags = IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_DEFER_TASKRUN | IORING_SETUP_COOP_TASKRUN | IORING_SETUP_CQSIZE;
     pr.cq_entries = CQ_ENTRIES;
-    int r = io_uring_queue_init_params(SQ_ENTRIES, &ring, &pr);
+    int r = io_uring_queue_init_params(SQ_ENTRIES, &R[0].ring, &pr);
     if (r == -EINVAL) {
         memset(&pr, 0, sizeof pr);
         pr.flags = IORING_SETUP_CQSIZE; pr.cq_entries = CQ_ENTRIES;
-        r = io_uring_queue_init_params(SQ_ENTRIES, &ring, &pr);
+        r = io_uring_queue_init_params(SQ_ENTRIES, &R[0].ring, &pr);
         if (r == 0) fprintf(stderr, "io_uring: plain setup (DEFER_TASKRUN unavailable)\n");
     }
     if (r < 0) { fprintf(stderr, "io_uring_queue_init: %s\n", strerror(-r)); return 1; }
 
-    r = io_uring_register_files_sparse(&ring, nconns);
+    r = io_uring_register_files_sparse(&R[0].ring, nconns);
     if (r < 0) {
         /* The kernel may cap the table below RLIMIT_NOFILE; halve until it fits. */
-        while (r < 0 && nconns > 1024) { nconns /= 2; r = io_uring_register_files_sparse(&ring, nconns); }
+        while (r < 0 && nconns > 1024) { nconns /= 2; r = io_uring_register_files_sparse(&R[0].ring, nconns); }
         if (r < 0) { fprintf(stderr, "register_files_sparse: %s\n", strerror(-r)); return 1; }
     }
+    R[0].tbl = R[0].cap = nconns; R[0].efd = -1;
+    nrings = 1;
     conns = calloc(nconns, sizeof *conns);
     dirty = calloc(nconns, sizeof *dirty);
     scratch = malloc(SCRATCH_CAP);
@@ -1155,7 +1172,7 @@ int main(int argc, char **argv) {
 
     arm_accept();
     for (;;) {
-        r = io_uring_submit_and_wait(&ring, 1);
+        r = io_uring_submit_and_wait(&R[0].ring, 1);
         if (r < 0 && r != -EINTR && r != -EAGAIN && r != -EBUSY) {
             fprintf(stderr, "io_uring_submit_and_wait: %s\n", strerror(-r));
         }
@@ -1165,8 +1182,8 @@ int main(int argc, char **argv) {
         db_batch_begin(db);
         unsigned head, seen = 0;
         struct io_uring_cqe *cqe;
-        io_uring_for_each_cqe(&ring, head, cqe) { on_cqe(cqe); seen++; }
-        io_uring_cq_advance(&ring, seen);
+        io_uring_for_each_cqe(&R[0].ring, head, cqe) { on_cqe(cqe); seen++; }
+        io_uring_cq_advance(&R[0].ring, seen);
 
         if (db_batch_commit(db) != 0 && nwspans) {
             /* Commit failed: every write response of this batch becomes a 500.
@@ -1191,7 +1208,7 @@ int main(int argc, char **argv) {
         nwspans = 0;
         for (uint32_t i = 0; i < ndirty; i++) flush_conn(dirty[i]);
         ndirty = 0;
-        io_uring_submit(&ring);
+        io_uring_submit(&R[0].ring);
         maybe_print_plan(last_plan, sizeof last_plan);
         db_maybe_checkpoint(db, 1000);
     }
