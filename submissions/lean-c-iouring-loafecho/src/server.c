@@ -18,11 +18,14 @@
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <signal.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <sys/epoll.h>
+#include <sys/eventfd.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
@@ -91,6 +94,9 @@ static double    now_unix;
 static char     *scratch;      /* db JSON bodies */
 static char     *bodybuf;      /* decoded POST body */
 static unsigned long n_accept_err, n_nobufs;
+static unsigned long n_accepted, n_enfile;
+static unsigned long n_wait_timeouts, n_lost_wakeups;   /* multi-ring epoll sleeps */
+static int       epfd = -1;
 
 /* ------------------------------------------------------------------ util */
 
@@ -717,10 +723,32 @@ fallback:
 static unsigned ring_flags;    /* setup flags of every ring, settled when ring 0 is created */
 static uint32_t ring_tbl;      /* fixed-file table size asked for per ring */
 
-/* Create ring k (rings are created in order): io_uring, sparse fixed-file
- * table, provided-buffer ring. Returns 0, or -1 with ring k left unused. */
+/* With more than one ring the loop sleeps in epoll_wait on one eventfd per
+ * ring (edge-triggered). The eventfds stay disabled (IORING_CQ_EVENTFD_DISABLED)
+ * except around that sleep, so a busy loop never pays for their signals. */
+static int ring_add_eventfd(unsigned k) {
+    uring_t *g = &R[k];
+    if (epfd < 0 && (epfd = epoll_create1(EPOLL_CLOEXEC)) < 0) return -errno;
+    int fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+    if (fd < 0) return -errno;
+    int r = io_uring_register_eventfd(&g->ring, fd);
+    if (r < 0) { close(fd); return r; }
+    io_uring_cq_eventfd_toggle(&g->ring, false);
+    struct epoll_event ev = { .events = EPOLLIN | EPOLLET, .data.u32 = k };
+    if (epoll_ctl(epfd, EPOLL_CTL_ADD, fd, &ev) < 0) { r = -errno; io_uring_unregister_eventfd(&g->ring); close(fd); return r; }
+    g->efd = fd;
+    return 0;
+}
+
+/* Create ring k (rings are created in order, ring k+1 only between passes):
+ * io_uring, sparse fixed-file table, eventfd once there are two rings,
+ * provided-buffer ring. Returns 0, or -1 with ring k left unused. */
 static int ring_create(unsigned k) {
     uring_t *g = &R[k];
+    if (k == 1 && R[0].efd < 0) {
+        int e = ring_add_eventfd(0);
+        if (e < 0) { fprintf(stderr, "ring 0: eventfd: %s\n", strerror(-e)); return -1; }
+    }
     struct io_uring_params pr;
     memset(&pr, 0, sizeof pr);
     pr.flags = ring_flags; pr.cq_entries = CQ_ENTRIES;
@@ -743,9 +771,104 @@ static int ring_create(unsigned k) {
         return -1;
     }
     g->tbl = g->cap = n; g->used = g->acc_inflight = 0; g->efd = -1;
+    if (k > 0) {
+        int e = ring_add_eventfd(k);
+        if (e < 0) {
+            fprintf(stderr, "ring %u: eventfd: %s\n", k, strerror(-e));
+            io_uring_queue_exit(&g->ring);
+            return -1;
+        }
+    }
     setup_bufring(k);
     nrings = (int)k + 1;
     return 0;
+}
+
+/* ------------------------------------------------------------- the wait */
+
+/* Something for this ring's kernel side or for the loop: SQEs not yet
+ * submitted, deferred task work (IORING_SQ_TASKRUN, set by the kernel when
+ * the work list goes non-empty, because every ring has TASKRUN_FLAG), a CQ
+ * overflow to flush, or completions to reap. */
+static inline int ring_busy(const struct io_uring *u) {
+    return io_uring_cq_ready(u) || io_uring_sq_ready(u) ||
+           (IO_URING_READ_ONCE(*u->sq.kflags) & (IORING_SQ_TASKRUN | IORING_SQ_CQ_OVERFLOW));
+}
+
+static void eventfds_enable(int on) {
+    for (int k = 0; k < nrings; k++) io_uring_cq_eventfd_toggle(&R[k].ring, on);
+}
+
+/* Several rings: enter only the rings that need it, and return as soon as
+ * any ring has completions. With nothing anywhere: enable the eventfds,
+ * fence, look at every ring once more (work queued while the eventfds were
+ * off set IORING_SQ_TASKRUN, which this sees; work queued after the fence
+ * signals an eventfd), then sleep in epoll. A 1 s timeout backs that up; a
+ * timeout that finds work counts as a lost wakeup (should stay 0). */
+static void wait_rings(void) {
+    struct epoll_event evs[MAX_RINGS];
+    for (;;) {
+        int ready = 0;
+        for (int k = 0; k < nrings; k++) {
+            struct io_uring *u = &R[k].ring;
+            if (io_uring_sq_ready(u) || (IO_URING_READ_ONCE(*u->sq.kflags) & (IORING_SQ_TASKRUN | IORING_SQ_CQ_OVERFLOW))) {
+                int r = io_uring_submit_and_get_events(u);
+                if (r < 0 && r != -EINTR && r != -EAGAIN && r != -EBUSY)
+                    fprintf(stderr, "ring %d: io_uring_submit_and_get_events: %s\n", k, strerror(-r));
+            }
+            if (io_uring_cq_ready(u)) ready = 1;
+        }
+        if (ready) return;
+        eventfds_enable(1);
+        atomic_thread_fence(memory_order_seq_cst);
+        int busy = 0;
+        for (int k = 0; k < nrings && !busy; k++) busy = ring_busy(&R[k].ring);
+        if (!busy) {
+            int n = epoll_wait(epfd, evs, MAX_RINGS, 1000);
+            if (n == 0) {
+                n_wait_timeouts++;
+                for (int k = 0; k < nrings; k++)
+                    if (ring_busy(&R[k].ring)) {
+                        if (n_lost_wakeups++ % 100 == 0)
+                            fprintf(stderr, "wait: 1 s epoll timeout found ring %d busy (lost wakeup %lu)\n", k, n_lost_wakeups);
+                        break;
+                    }
+            } else if (n < 0 && errno != EINTR) {
+                fprintf(stderr, "epoll_wait: %s\n", strerror(errno));
+            }
+        }
+        eventfds_enable(0);
+    }
+}
+
+/* One line of counters on stderr: on SIGUSR1, and on SIGTERM/SIGINT just
+ * before the process dies of that signal (as it did before this handler).
+ * Only write(2) and stack formatting, so it is safe in a signal handler. */
+static char *st_str(char *p, const char *s) { while (*s) *p++ = *s++; return p; }
+
+static void write_stats(const char *why) {
+    char b[512], *p = b;
+    p = st_str(p, why);
+    p = st_str(p, ": rings="); p = put_u64(p, (uint64_t)nrings);
+    p = st_str(p, " used=");
+    for (int k = 0; k < nrings; k++) { if (k) *p++ = ','; p = put_u64(p, R[k].used); }
+    p = st_str(p, " table="); p = put_u64(p, R[0].tbl);
+    p = st_str(p, " accepted="); p = put_u64(p, n_accepted);
+    p = st_str(p, " accept_errors="); p = put_u64(p, n_accept_err);
+    p = st_str(p, " enfile="); p = put_u64(p, n_enfile);
+    p = st_str(p, " nobufs="); p = put_u64(p, n_nobufs);
+    p = st_str(p, " wait_timeouts="); p = put_u64(p, n_wait_timeouts);
+    p = st_str(p, " lost_wakeups="); p = put_u64(p, n_lost_wakeups);
+    *p++ = '\n';
+    ssize_t w = write(2, b, (size_t)(p - b));
+    (void)w;
+}
+
+static void on_signal(int sig) {
+    int e = errno;
+    write_stats(sig == SIGUSR1 ? "stats" : "shutdown");
+    if (sig != SIGUSR1) { signal(sig, SIG_DFL); raise(sig); }
+    errno = e;
 }
 
 /* NLISTEN listening sockets with SO_REUSEPORT on host:port (the kernel
@@ -1188,6 +1311,13 @@ int main(int argc, char **argv) {
     if (!port || !*port) port = "80";
 
     signal(SIGPIPE, SIG_IGN);
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_handler = on_signal;
+    sigemptyset(&sa.sa_mask);
+    sigaction(SIGTERM, &sa, NULL);
+    sigaction(SIGINT, &sa, NULL);
+    sigaction(SIGUSR1, &sa, NULL);
     clock_gettime(CLOCK_MONOTONIC, &t_start);
     jwt_init_tables();
     hmac_sha256_setkey(&jwt_key, secret, strlen(secret));
@@ -1219,24 +1349,40 @@ int main(int argc, char **argv) {
     scratch = malloc(SCRATCH_CAP);
     bodybuf = malloc(MAX_BODY);
     if (!conns || !dirty || !scratch || !bodybuf) { fprintf(stderr, "out of memory\n"); return 1; }
-    ring_flags = IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_DEFER_TASKRUN | IORING_SETUP_COOP_TASKRUN | IORING_SETUP_CQSIZE;
+    /* TASKRUN_FLAG on every ring, ring 0 included: once there are several
+     * rings, IORING_SQ_TASKRUN is how the loop sees deferred work it has not
+     * run yet (see wait_rings). */
+    ring_flags = IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_DEFER_TASKRUN | IORING_SETUP_COOP_TASKRUN |
+                 IORING_SETUP_TASKRUN_FLAG | IORING_SETUP_CQSIZE;
     if (ring_create(0) < 0) return 1;
     fprintf(stderr, "listening on %s:%s (%d SO_REUSEPORT listeners, fixed files %u)\n", host, port, NLISTEN, R[0].tbl);
 
     for (unsigned l = 0; l < NLISTEN; l++) arm_accept(l);
     for (;;) {
-        int r = io_uring_submit_and_wait(&R[0].ring, 1);
-        if (r < 0 && r != -EINTR && r != -EAGAIN && r != -EBUSY) {
-            fprintf(stderr, "io_uring_submit_and_wait: %s\n", strerror(-r));
+        if (nrings == 1) {
+            /* One ring (below one full table of connections): as before, one
+             * enter that submits and waits. */
+            int r = io_uring_submit_and_wait(&R[0].ring, 1);
+            if (r < 0 && r != -EINTR && r != -EAGAIN && r != -EBUSY) {
+                fprintf(stderr, "io_uring_submit_and_wait: %s\n", strerror(-r));
+            }
+        } else {
+            wait_rings();
         }
         struct timespec now; clock_gettime(CLOCK_REALTIME, &now);
         now_unix = (double)now.tv_sec + now.tv_nsec / 1e9;
 
+        /* One batch for every ring's completions: one transaction, one commit.
+         * for_each_cqe re-reads the CQ tail, so completions posted while a
+         * ring is drained (a full SQ submits from get_sqe) are in this batch. */
         db_batch_begin(db);
-        unsigned head, seen = 0;
-        struct io_uring_cqe *cqe;
-        io_uring_for_each_cqe(&R[0].ring, head, cqe) { on_cqe(0, cqe); seen++; }
-        io_uring_cq_advance(&R[0].ring, seen);
+        for (int k = 0; k < nrings; k++) {
+            struct io_uring *u = &R[k].ring;
+            unsigned head, seen = 0;
+            struct io_uring_cqe *cqe;
+            io_uring_for_each_cqe(u, head, cqe) { on_cqe((unsigned)k, cqe); seen++; }
+            io_uring_cq_advance(u, seen);
+        }
 
         if (db_batch_commit(db) != 0 && nwspans) {
             /* Commit failed: every write response of this batch becomes a 500.
@@ -1261,7 +1407,8 @@ int main(int argc, char **argv) {
         nwspans = 0;
         for (uint32_t i = 0; i < ndirty; i++) flush_conn(dirty[i]);
         ndirty = 0;
-        io_uring_submit(&R[0].ring);
+        for (int k = 0; k < nrings; k++)
+            if (io_uring_sq_ready(&R[k].ring)) io_uring_submit(&R[k].ring);
         maybe_print_plan(last_plan, sizeof last_plan);
         db_maybe_checkpoint(db, 1000);
     }
