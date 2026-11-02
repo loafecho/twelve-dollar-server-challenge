@@ -39,7 +39,6 @@
 #define SCRATCH_CAP   (512 * 1024)
 #define SQ_ENTRIES    4096
 #define CQ_ENTRIES    65536
-#define MAX_FIXED     (1u << 20)   /* the kernel's IORING_MAX_FIXED_FILES */
 
 enum { UD_ACCEPT = 1, UD_RECV, UD_SEND, UD_CANCEL, UD_CLOSE };
 
@@ -59,6 +58,10 @@ typedef struct {
 typedef struct { uint32_t slot, gen; size_t off, len; int close; } wspan_t;
 
 #define MAX_RINGS     6
+#define RING_SHIFT    16           /* global slot = ring << RING_SHIFT | slot in that ring's table */
+#define RING_TBL_MAX  (1u << RING_SHIFT)
+#define RING_OF(gs)   ((unsigned)((gs) >> RING_SHIFT))
+#define LSLOT(gs)     ((gs) & (RING_TBL_MAX - 1))
 
 /* One io_uring with its own fixed-file table and provided-buffer ring. */
 typedef struct {
@@ -173,17 +176,20 @@ static const char E_TOOLARGE[]  = ERR_BODY("request too large");
 
 /* ----------------------------------------------------------- connections */
 
+/* Slots are global (gs): ring RING_OF(gs), index LSLOT(gs) in that ring's
+ * fixed-file table. Only the local index goes to the kernel. */
 static void close_conn(uint32_t slot) {
     conn_t *c = &conns[slot];
     if (!c->open) return;
     c->open = 0;
-    if (io_uring_sq_space_left(&R[0].ring) < 2) io_uring_submit(&R[0].ring);
-    struct io_uring_sqe *s = get_sqe(0);
-    io_uring_prep_cancel_fd(s, (int)slot, IORING_ASYNC_CANCEL_ALL | IORING_ASYNC_CANCEL_FD_FIXED);
+    unsigned g = RING_OF(slot);
+    if (io_uring_sq_space_left(&R[g].ring) < 2) io_uring_submit(&R[g].ring);
+    struct io_uring_sqe *s = get_sqe(g);
+    io_uring_prep_cancel_fd(s, (int)LSLOT(slot), IORING_ASYNC_CANCEL_ALL | IORING_ASYNC_CANCEL_FD_FIXED);
     s->flags |= IOSQE_IO_HARDLINK;
     io_uring_sqe_set_data64(s, mkud(UD_CANCEL, slot, c->gen));
-    s = get_sqe(0);
-    io_uring_prep_close_direct(s, slot);
+    s = get_sqe(g);
+    io_uring_prep_close_direct(s, LSLOT(slot));
     io_uring_sqe_set_data64(s, mkud(UD_CLOSE, slot, c->gen));
     /* A closed slot keeps no heap: drop the request and response buffers.
      * The send buffer goes too unless a send may still be reading it; then
@@ -197,13 +203,14 @@ static void close_conn(uint32_t slot) {
 
 static void arm_recv(uint32_t slot) {
     conn_t *c = &conns[slot];
-    struct io_uring_sqe *s = get_sqe(0);
-    if (R[0].use_bufring) {
-        io_uring_prep_recv_multishot(s, (int)slot, NULL, 0, 0);
+    unsigned g = RING_OF(slot);
+    struct io_uring_sqe *s = get_sqe(g);
+    if (R[g].use_bufring) {
+        io_uring_prep_recv_multishot(s, (int)LSLOT(slot), NULL, 0, 0);
         s->flags |= IOSQE_FIXED_FILE | IOSQE_BUFFER_SELECT;
         s->buf_group = 0;
     } else {
-        io_uring_prep_recv(s, (int)slot, c->rbuf, RECV_BUF_SZ, 0);
+        io_uring_prep_recv(s, (int)LSLOT(slot), c->rbuf, RECV_BUF_SZ, 0);
         s->flags |= IOSQE_FIXED_FILE;
     }
     io_uring_sqe_set_data64(s, mkud(UD_RECV, slot, c->gen));
@@ -217,8 +224,8 @@ static void arm_accept(void) {
 
 static void post_send(uint32_t slot) {
     conn_t *c = &conns[slot];
-    struct io_uring_sqe *s = get_sqe(0);
-    io_uring_prep_send(s, (int)slot, c->snd + c->snd_off, c->snd_len - c->snd_off, MSG_NOSIGNAL);
+    struct io_uring_sqe *s = get_sqe(RING_OF(slot));
+    io_uring_prep_send(s, (int)LSLOT(slot), c->snd + c->snd_off, c->snd_len - c->snd_off, MSG_NOSIGNAL);
     s->flags |= IOSQE_FIXED_FILE;
     io_uring_sqe_set_data64(s, mkud(UD_SEND, slot, c->gen));
 }
@@ -1129,7 +1136,7 @@ int main(int argc, char **argv) {
      * so the table is as large as the kernel allows: <= the soft RLIMIT_NOFILE
      * (just raised to the hard limit) and <= IORING_MAX_FIXED_FILES. Untouched
      * slots of conns[] and dirty[] cost no resident memory. */
-    nconns = rl.rlim_max == RLIM_INFINITY || rl.rlim_max > MAX_FIXED ? MAX_FIXED : (uint32_t)rl.rlim_max;
+    nconns = rl.rlim_max == RLIM_INFINITY || rl.rlim_max > RING_TBL_MAX ? RING_TBL_MAX : (uint32_t)rl.rlim_max;
     if (nconns < 1024) nconns = 1024;
 
     char err[512] = {0};
