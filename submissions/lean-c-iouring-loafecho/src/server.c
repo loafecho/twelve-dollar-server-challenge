@@ -1,15 +1,19 @@
 /* server.c — HTTP/1.1 front end of lean-c-iouring-loafecho.
  *
- * One process, one thread, one io_uring:
- *   - multishot accept straight into the ring's fixed-file table (direct
- *     descriptors; no fd per connection in the process table),
- *   - multishot recv into a provided buffer ring (falls back to one 2 KB
- *     buffer per connection if the kernel refuses the ring),
+ * One process, one thread, one io_uring per 65,535 connections (up to 6):
+ *   - bounded one-shot accepts straight into a ring's fixed-file table
+ *     (direct descriptors; no fd per connection in the process table). A
+ *     table holds at most RLIMIT_NOFILE slots, so the next ring is created
+ *     when the existing ones are full; accepts never outrun the free slots,
+ *     so the kernel never accepts a connection it then has to drop,
+ *   - multishot recv into a provided buffer ring per ring (falls back to one
+ *     2 KB buffer per connection if the kernel refuses the ring),
  *   - send from a per-connection buffer.
- * Every completion batch runs between db_batch_begin()/db_batch_commit():
- * writes in one batch share one transaction (group commit), and nothing —
- * read or write — is handed to the kernel for sending before the commit
- * returned, so a 201 always means the row is committed.
+ * Every completion batch — all rings' completions together — runs between
+ * db_batch_begin()/db_batch_commit(): writes in one batch share one
+ * transaction (group commit), and nothing — read or write — is handed to the
+ * kernel for sending before the commit returned, so a 201 always means the
+ * row is committed.
  * The SQLite layer is in db.c (see db.h). */
 #define _GNU_SOURCE
 #include <errno.h>
