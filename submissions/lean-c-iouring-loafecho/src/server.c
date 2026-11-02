@@ -713,6 +713,40 @@ fallback:
     g->use_bufring = 0;
 }
 
+static unsigned ring_flags;    /* setup flags of every ring, settled when ring 0 is created */
+static uint32_t ring_tbl;      /* fixed-file table size asked for per ring */
+
+/* Create ring k (rings are created in order): io_uring, sparse fixed-file
+ * table, provided-buffer ring. Returns 0, or -1 with ring k left unused. */
+static int ring_create(unsigned k) {
+    uring_t *g = &R[k];
+    struct io_uring_params pr;
+    memset(&pr, 0, sizeof pr);
+    pr.flags = ring_flags; pr.cq_entries = CQ_ENTRIES;
+    int r = io_uring_queue_init_params(SQ_ENTRIES, &g->ring, &pr);
+    if (r == -EINVAL && k == 0) {
+        ring_flags = IORING_SETUP_CQSIZE;
+        memset(&pr, 0, sizeof pr);
+        pr.flags = ring_flags; pr.cq_entries = CQ_ENTRIES;
+        r = io_uring_queue_init_params(SQ_ENTRIES, &g->ring, &pr);
+        if (r == 0) fprintf(stderr, "io_uring: plain setup (DEFER_TASKRUN unavailable)\n");
+    }
+    if (r < 0) { fprintf(stderr, "ring %u: io_uring_queue_init: %s\n", k, strerror(-r)); return -1; }
+    uint32_t n = ring_tbl;
+    r = io_uring_register_files_sparse(&g->ring, n);
+    /* The kernel may cap the table below RLIMIT_NOFILE; halve until it fits. */
+    while (r < 0 && n > 1024) { n /= 2; r = io_uring_register_files_sparse(&g->ring, n); }
+    if (r < 0) {
+        fprintf(stderr, "ring %u: register_files_sparse(%u): %s\n", k, n, strerror(-r));
+        io_uring_queue_exit(&g->ring);
+        return -1;
+    }
+    g->tbl = g->cap = n; g->used = g->acc_inflight = 0; g->efd = -1;
+    setup_bufring(k);
+    nrings = (int)k + 1;
+    return 0;
+}
+
 static int open_listener(const char *host, const char *port) {
     struct addrinfo hints = {0}, *ai = NULL;
     hints.ai_family = AF_UNSPEC; hints.ai_socktype = SOCK_STREAM; hints.ai_flags = AI_PASSIVE;
@@ -1145,11 +1179,14 @@ int main(int argc, char **argv) {
     rl.rlim_cur = rl.rlim_max;
     setrlimit(RLIMIT_NOFILE, &rl);
     /* One fixed-file slot per connection, and each k6 user holds one connection,
-     * so the table is as large as the kernel allows: <= the soft RLIMIT_NOFILE
-     * (just raised to the hard limit) and <= IORING_MAX_FIXED_FILES. Untouched
-     * slots of conns[] and dirty[] cost no resident memory. */
-    nconns = rl.rlim_max == RLIM_INFINITY || rl.rlim_max > RING_TBL_MAX ? RING_TBL_MAX : (uint32_t)rl.rlim_max;
-    if (nconns < 1024) nconns = 1024;
+     * so each ring's table is as large as the kernel allows: <= the soft
+     * RLIMIT_NOFILE (just raised to the hard limit) and <= RING_TBL_MAX (the
+     * local-index width of a global slot). conns[] and dirty[] are indexed by
+     * global slot and sized for MAX_RINGS full tables; untouched pages cost no
+     * resident memory. */
+    ring_tbl = rl.rlim_max == RLIM_INFINITY || rl.rlim_max > RING_TBL_MAX ? RING_TBL_MAX : (uint32_t)rl.rlim_max;
+    if (ring_tbl < 1024) ring_tbl = 1024;
+    nconns = (uint32_t)MAX_RINGS << RING_SHIFT;
 
     char err[512] = {0};
     db = db_open(path, err, sizeof err);
@@ -1160,38 +1197,18 @@ int main(int argc, char **argv) {
     listen_fd = open_listener(host, port);
     if (listen_fd < 0) return 1;
 
-    struct io_uring_params pr;
-    memset(&pr, 0, sizeof pr);
-    pr.flags = IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_DEFER_TASKRUN | IORING_SETUP_COOP_TASKRUN | IORING_SETUP_CQSIZE;
-    pr.cq_entries = CQ_ENTRIES;
-    int r = io_uring_queue_init_params(SQ_ENTRIES, &R[0].ring, &pr);
-    if (r == -EINVAL) {
-        memset(&pr, 0, sizeof pr);
-        pr.flags = IORING_SETUP_CQSIZE; pr.cq_entries = CQ_ENTRIES;
-        r = io_uring_queue_init_params(SQ_ENTRIES, &R[0].ring, &pr);
-        if (r == 0) fprintf(stderr, "io_uring: plain setup (DEFER_TASKRUN unavailable)\n");
-    }
-    if (r < 0) { fprintf(stderr, "io_uring_queue_init: %s\n", strerror(-r)); return 1; }
-
-    r = io_uring_register_files_sparse(&R[0].ring, nconns);
-    if (r < 0) {
-        /* The kernel may cap the table below RLIMIT_NOFILE; halve until it fits. */
-        while (r < 0 && nconns > 1024) { nconns /= 2; r = io_uring_register_files_sparse(&R[0].ring, nconns); }
-        if (r < 0) { fprintf(stderr, "register_files_sparse: %s\n", strerror(-r)); return 1; }
-    }
-    R[0].tbl = R[0].cap = nconns; R[0].efd = -1;
-    nrings = 1;
     conns = calloc(nconns, sizeof *conns);
     dirty = calloc(nconns, sizeof *dirty);
     scratch = malloc(SCRATCH_CAP);
     bodybuf = malloc(MAX_BODY);
     if (!conns || !dirty || !scratch || !bodybuf) { fprintf(stderr, "out of memory\n"); return 1; }
-    setup_bufring(0);
-    fprintf(stderr, "listening on %s:%s (fixed files %u)\n", host, port, nconns);
+    ring_flags = IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_DEFER_TASKRUN | IORING_SETUP_COOP_TASKRUN | IORING_SETUP_CQSIZE;
+    if (ring_create(0) < 0) return 1;
+    fprintf(stderr, "listening on %s:%s (fixed files %u)\n", host, port, R[0].tbl);
 
     arm_accept();
     for (;;) {
-        r = io_uring_submit_and_wait(&R[0].ring, 1);
+        int r = io_uring_submit_and_wait(&R[0].ring, 1);
         if (r < 0 && r != -EINTR && r != -EAGAIN && r != -EBUSY) {
             fprintf(stderr, "io_uring_submit_and_wait: %s\n", strerror(-r));
         }
