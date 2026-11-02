@@ -102,7 +102,7 @@ static char     *scratch;      /* db JSON bodies */
 static char     *bodybuf;      /* decoded POST body */
 static unsigned long n_accept_err, n_nobufs;
 static unsigned long n_accepted, n_enfile;
-static unsigned long n_wait_timeouts, n_lost_wakeups;   /* multi-ring epoll sleeps */
+static unsigned long n_sleeps, n_wait_timeouts, n_lost_wakeups;   /* multi-ring epoll sleeps */
 static int       epfd = -1;
 
 /* ------------------------------------------------------------------ util */
@@ -838,6 +838,7 @@ static void wait_rings(void) {
         int busy = 0;
         for (int k = 0; k < nrings && !busy; k++) busy = ring_busy(&R[k].ring);
         if (!busy) {
+            n_sleeps++;
             int n = epoll_wait(epfd, evs, MAX_RINGS, 1000);
             if (n == 0) {
                 n_wait_timeouts++;
@@ -928,6 +929,7 @@ static void write_stats(const char *why) {
     p = st_str(p, " accept_errors="); p = put_u64(p, n_accept_err);
     p = st_str(p, " enfile="); p = put_u64(p, n_enfile);
     p = st_str(p, " nobufs="); p = put_u64(p, n_nobufs);
+    p = st_str(p, " sleeps="); p = put_u64(p, n_sleeps);
     p = st_str(p, " wait_timeouts="); p = put_u64(p, n_wait_timeouts);
     p = st_str(p, " lost_wakeups="); p = put_u64(p, n_lost_wakeups);
     *p++ = '\n';
