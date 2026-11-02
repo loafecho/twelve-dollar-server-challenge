@@ -58,6 +58,7 @@ typedef struct {
 typedef struct { uint32_t slot, gen; size_t off, len; int close; } wspan_t;
 
 #define MAX_RINGS     6
+#define NLISTEN       8            /* SO_REUSEPORT listeners on the one port */
 #define RING_SHIFT    16           /* global slot = ring << RING_SHIFT | slot in that ring's table */
 #define RING_TBL_MAX  (1u << RING_SHIFT)
 #define RING_OF(gs)   ((unsigned)((gs) >> RING_SHIFT))
@@ -82,7 +83,7 @@ static conn_t   *conns;
 static uint32_t  nconns;
 static uint32_t *dirty;  static uint32_t ndirty;
 static wspan_t  *wspans; static size_t nwspans, wspans_cap;
-static int       listen_fd;
+static int       listen_fds[NLISTEN];
 static db_t     *db;
 static hmac_key  jwt_key;
 static struct timespec t_start;
@@ -216,10 +217,10 @@ static void arm_recv(uint32_t slot) {
     io_uring_sqe_set_data64(s, mkud(UD_RECV, slot, c->gen));
 }
 
-static void arm_accept(void) {
+static void arm_accept(unsigned l) {
     struct io_uring_sqe *s = get_sqe(0);
-    io_uring_prep_multishot_accept_direct(s, listen_fd, NULL, NULL, 0);
-    io_uring_sqe_set_data64(s, mkud(UD_ACCEPT, 0, 0));
+    io_uring_prep_multishot_accept_direct(s, listen_fds[l], NULL, NULL, 0);
+    io_uring_sqe_set_data64(s, mkud(UD_ACCEPT, l, 0));
 }
 
 static void post_send(uint32_t slot) {
@@ -608,7 +609,7 @@ static void on_cqe(unsigned k, struct io_uring_cqe *cqe) {
         } else if (n_accept_err++ % 1000 == 0) {
             fprintf(stderr, "accept: %s (%lu so far)\n", strerror(-res), n_accept_err);
         }
-        if (!(cqe->flags & IORING_CQE_F_MORE)) arm_accept();
+        if (!(cqe->flags & IORING_CQE_F_MORE)) arm_accept((unsigned)u);
         return;
 
     case UD_RECV: {
@@ -747,24 +748,41 @@ static int ring_create(unsigned k) {
     return 0;
 }
 
-static int open_listener(const char *host, const char *port) {
+/* NLISTEN listening sockets with SO_REUSEPORT on host:port (the kernel
+ * spreads incoming connections over them, each with its own backlog). The
+ * port is first bound once without SO_REUSEPORT and released: if anything
+ * already listens there (a stale server), startup fails instead of silently
+ * joining its SO_REUSEPORT group. */
+static int open_listeners(const char *host, const char *port) {
     struct addrinfo hints = {0}, *ai = NULL;
     hints.ai_family = AF_UNSPEC; hints.ai_socktype = SOCK_STREAM; hints.ai_flags = AI_PASSIVE;
     int r = getaddrinfo(host, port, &hints, &ai);
     if (r != 0) { fprintf(stderr, "getaddrinfo %s:%s: %s\n", host, port, gai_strerror(r)); return -1; }
-    int fd = -1;
-    for (struct addrinfo *a = ai; a; a = a->ai_next) {
-        fd = socket(a->ai_family, a->ai_socktype | SOCK_CLOEXEC, a->ai_protocol);
-        if (fd < 0) continue;
-        int one = 1;
+    int ok = 0, err = 0, one = 1;
+    for (struct addrinfo *a = ai; a && !ok; a = a->ai_next) {
+        int fd = socket(a->ai_family, a->ai_socktype | SOCK_CLOEXEC, a->ai_protocol);
+        if (fd < 0) { err = errno; continue; }
         setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
-        setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);  /* inherited by accepted sockets */
-        if (bind(fd, a->ai_addr, a->ai_addrlen) == 0 && listen(fd, 65535) == 0) break;
-        close(fd); fd = -1;
+        r = bind(fd, a->ai_addr, a->ai_addrlen);
+        if (r != 0) err = errno;
+        close(fd);
+        if (r != 0) continue;
+        int i;
+        for (i = 0; i < NLISTEN; i++) {
+            fd = socket(a->ai_family, a->ai_socktype | SOCK_CLOEXEC, a->ai_protocol);
+            if (fd < 0) { err = errno; break; }
+            setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+            setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &one, sizeof one);
+            setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);  /* inherited by accepted sockets */
+            if (bind(fd, a->ai_addr, a->ai_addrlen) != 0 || listen(fd, 65535) != 0) { err = errno; close(fd); break; }
+            listen_fds[i] = fd;
+        }
+        if (i == NLISTEN) ok = 1;
+        else while (i-- > 0) close(listen_fds[i]);
     }
     freeaddrinfo(ai);
-    if (fd < 0) fprintf(stderr, "cannot listen on %s:%s: %s\n", host, port, strerror(errno));
-    return fd;
+    if (!ok) fprintf(stderr, "cannot listen on %s:%s: %s\n", host, port, strerror(err));
+    return ok ? 0 : -1;
 }
 
 static void maybe_print_plan(char *last, size_t cap) {
@@ -1194,8 +1212,7 @@ int main(int argc, char **argv) {
     char last_plan[32] = {0};
     maybe_print_plan(last_plan, sizeof last_plan);
 
-    listen_fd = open_listener(host, port);
-    if (listen_fd < 0) return 1;
+    if (open_listeners(host, port) < 0) return 1;
 
     conns = calloc(nconns, sizeof *conns);
     dirty = calloc(nconns, sizeof *dirty);
@@ -1204,9 +1221,9 @@ int main(int argc, char **argv) {
     if (!conns || !dirty || !scratch || !bodybuf) { fprintf(stderr, "out of memory\n"); return 1; }
     ring_flags = IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_DEFER_TASKRUN | IORING_SETUP_COOP_TASKRUN | IORING_SETUP_CQSIZE;
     if (ring_create(0) < 0) return 1;
-    fprintf(stderr, "listening on %s:%s (fixed files %u)\n", host, port, R[0].tbl);
+    fprintf(stderr, "listening on %s:%s (%d SO_REUSEPORT listeners, fixed files %u)\n", host, port, NLISTEN, R[0].tbl);
 
-    arm_accept();
+    for (unsigned l = 0; l < NLISTEN; l++) arm_accept(l);
     for (;;) {
         int r = io_uring_submit_and_wait(&R[0].ring, 1);
         if (r < 0 && r != -EINTR && r != -EAGAIN && r != -EBUSY) {
