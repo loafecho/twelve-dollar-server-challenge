@@ -570,13 +570,15 @@ static void on_data(uint32_t slot, const char *data, size_t n) {
 
 /* ------------------------------------------------------------ CQE dispatch */
 
-static inline void return_buf(unsigned bid) {
-    io_uring_buf_ring_add(R[0].br, R[0].bufbase + (size_t)bid * RECV_BUF_SZ, RECV_BUF_SZ, (unsigned short)bid,
+static inline void return_buf(unsigned g, unsigned bid) {
+    io_uring_buf_ring_add(R[g].br, R[g].bufbase + (size_t)bid * RECV_BUF_SZ, RECV_BUF_SZ, (unsigned short)bid,
                           io_uring_buf_ring_mask(NBUFS), 0);
-    io_uring_buf_ring_advance(R[0].br, 1);
+    io_uring_buf_ring_advance(R[g].br, 1);
 }
 
-static void on_cqe(struct io_uring_cqe *cqe) {
+/* One completion from ring k. For recv/send/cancel/close the low 32 bits of
+ * user_data are the global slot (always on ring k). */
+static void on_cqe(unsigned k, struct io_uring_cqe *cqe) {
     uint64_t u = io_uring_cqe_get_data64(cqe);
     unsigned type = (unsigned)(u >> 56);
     uint32_t gen = (uint32_t)(u >> 32) & 0xffffff;
@@ -586,20 +588,22 @@ static void on_cqe(struct io_uring_cqe *cqe) {
     switch (type) {
     case UD_ACCEPT:
         if (res >= 0) {
-            if ((uint32_t)res >= nconns) {   /* cannot happen: table size == nconns */
-                struct io_uring_sqe *s = get_sqe(0);
+            R[k].used++;                      /* the kernel slot is taken until its close_direct completes */
+            uint32_t gs = (uint32_t)k << RING_SHIFT | (uint32_t)res;
+            if ((uint32_t)res >= R[k].tbl) {  /* cannot happen: the kernel allocates below tbl */
+                struct io_uring_sqe *s = get_sqe(k);
                 io_uring_prep_close_direct(s, (unsigned)res);
-                io_uring_sqe_set_data64(s, mkud(UD_CLOSE, 0, 0));
+                io_uring_sqe_set_data64(s, mkud(UD_CLOSE, gs, 0));
             } else {
-                conn_t *c = &conns[res];
+                conn_t *c = &conns[gs];
                 c->gen = (c->gen + 1) & 0xffffff;
                 c->open = 1; c->sending = 0; c->close_after = 0; c->cont_sent = 0;
                 c->in_len = 0; c->need = 0; c->out_len = 0; c->snd_len = c->snd_off = 0;
                 /* A send still in flight when the previous connection on this
                  * slot closed left its buffer; that send is finished now. */
                 if (c->snd) { free(c->snd); c->snd = NULL; c->snd_cap = 0; }
-                if (!R[0].use_bufring && !c->rbuf) c->rbuf = xrealloc(NULL, RECV_BUF_SZ);
-                arm_recv((uint32_t)res);
+                if (!R[k].use_bufring && !c->rbuf) c->rbuf = xrealloc(NULL, RECV_BUF_SZ);
+                arm_recv(gs);
             }
         } else if (n_accept_err++ % 1000 == 0) {
             fprintf(stderr, "accept: %s (%lu so far)\n", strerror(-res), n_accept_err);
@@ -612,14 +616,14 @@ static void on_cqe(struct io_uring_cqe *cqe) {
         int has_buf = (cqe->flags & IORING_CQE_F_BUFFER) != 0;
         unsigned bid = cqe->flags >> IORING_CQE_BUFFER_SHIFT;
         int live = c->open && c->gen == gen;
-        if (!live) { if (has_buf) return_buf(bid); return; }
+        if (!live) { if (has_buf) return_buf(k, bid); return; }
         if (res > 0) {
-            on_data(slot, R[0].use_bufring ? R[0].bufbase + (size_t)bid * RECV_BUF_SZ : c->rbuf, (size_t)res);
-            if (has_buf) return_buf(bid);
-            if (!R[0].use_bufring || !(cqe->flags & IORING_CQE_F_MORE)) arm_recv(slot);
+            on_data(slot, R[k].use_bufring ? R[k].bufbase + (size_t)bid * RECV_BUF_SZ : c->rbuf, (size_t)res);
+            if (has_buf) return_buf(k, bid);
+            if (!R[k].use_bufring || !(cqe->flags & IORING_CQE_F_MORE)) arm_recv(slot);
             return;
         }
-        if (has_buf) return_buf(bid);
+        if (has_buf) return_buf(k, bid);
         if (res == -ENOBUFS) {
             if (n_nobufs++ % 1000 == 0) fprintf(stderr, "recv: out of provided buffers (%lu so far)\n", n_nobufs);
             if (!(cqe->flags & IORING_CQE_F_MORE)) arm_recv(slot);
@@ -647,7 +651,14 @@ static void on_cqe(struct io_uring_cqe *cqe) {
         return;
     }
 
-    default: /* UD_CANCEL, UD_CLOSE */
+    case UD_CLOSE:
+        /* The slot is free in the kernel table again. -EBADF would mean it
+         * was already empty; any other error leaves it counted as taken. */
+        if (res >= 0 || res == -EBADF) { if (R[k].used) R[k].used--; }
+        if (res < 0) fprintf(stderr, "close_direct ring %u slot %u: %s\n", k, (unsigned)LSLOT(slot), strerror(-res));
+        return;
+
+    default: /* UD_CANCEL */
         return;
     }
 }
@@ -1189,7 +1200,7 @@ int main(int argc, char **argv) {
         db_batch_begin(db);
         unsigned head, seen = 0;
         struct io_uring_cqe *cqe;
-        io_uring_for_each_cqe(&R[0].ring, head, cqe) { on_cqe(cqe); seen++; }
+        io_uring_for_each_cqe(&R[0].ring, head, cqe) { on_cqe(0, cqe); seen++; }
         io_uring_cq_advance(&R[0].ring, seen);
 
         if (db_batch_commit(db) != 0 && nwspans) {
