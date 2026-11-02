@@ -62,6 +62,9 @@ typedef struct { uint32_t slot, gen; size_t off, len; int close; } wspan_t;
 
 #define MAX_RINGS     6
 #define NLISTEN       8            /* SO_REUSEPORT listeners on the one port */
+#define ACC_PER_LISTEN 32          /* one-shot accepts in flight per listener */
+#define ACC_MARGIN    16           /* table slots never handed to accepts */
+#define TBL_MIN       64           /* smallest per-ring table */
 #define RING_SHIFT    16           /* global slot = ring << RING_SHIFT | slot in that ring's table */
 #define RING_TBL_MAX  (1u << RING_SHIFT)
 #define RING_OF(gs)   ((unsigned)((gs) >> RING_SHIFT))
@@ -87,6 +90,10 @@ static uint32_t  nconns;
 static uint32_t *dirty;  static uint32_t ndirty;
 static wspan_t  *wspans; static size_t nwspans, wspans_cap;
 static int       listen_fds[NLISTEN];
+static uint32_t  lst_inflight[NLISTEN];   /* accepts in flight per listener */
+static uint32_t  acc_total;               /* accepts in flight, all listeners */
+static unsigned  acc_rr;                  /* listener the next refill starts at */
+static int       ring_create_failed;
 static db_t     *db;
 static hmac_key  jwt_key;
 static struct timespec t_start;
@@ -221,12 +228,6 @@ static void arm_recv(uint32_t slot) {
         s->flags |= IOSQE_FIXED_FILE;
     }
     io_uring_sqe_set_data64(s, mkud(UD_RECV, slot, c->gen));
-}
-
-static void arm_accept(unsigned l) {
-    struct io_uring_sqe *s = get_sqe(0);
-    io_uring_prep_multishot_accept_direct(s, listen_fds[l], NULL, NULL, 0);
-    io_uring_sqe_set_data64(s, mkud(UD_ACCEPT, l, 0));
 }
 
 static void post_send(uint32_t slot) {
@@ -593,9 +594,13 @@ static void on_cqe(unsigned k, struct io_uring_cqe *cqe) {
     int res = cqe->res;
 
     switch (type) {
-    case UD_ACCEPT:
+    case UD_ACCEPT: {
+        /* One-shot accept_direct posted on ring k for listener (uint32_t)u. */
+        unsigned l = (unsigned)u;
+        R[k].acc_inflight--; lst_inflight[l]--; acc_total--;
         if (res >= 0) {
             R[k].used++;                      /* the kernel slot is taken until its close_direct completes */
+            n_accepted++;
             uint32_t gs = (uint32_t)k << RING_SHIFT | (uint32_t)res;
             if ((uint32_t)res >= R[k].tbl) {  /* cannot happen: the kernel allocates below tbl */
                 struct io_uring_sqe *s = get_sqe(k);
@@ -612,11 +617,20 @@ static void on_cqe(unsigned k, struct io_uring_cqe *cqe) {
                 if (!R[k].use_bufring && !c->rbuf) c->rbuf = xrealloc(NULL, RECV_BUF_SZ);
                 arm_recv(gs);
             }
+        } else if (res == -ENFILE) {
+            /* Should never happen: accepts in flight never exceed the free
+             * slots. The kernel accepted a connection and dropped it for want
+             * of a slot, so stop filling this ring at its current count. */
+            n_enfile++;
+            fprintf(stderr, "accept: ENFILE on ring %u (used %u, %u accepts in flight, table %u): "
+                    "a connection was dropped; ring %u frozen at %u (%lu ENFILE so far)\n",
+                    k, R[k].used, R[k].acc_inflight, R[k].tbl, k, R[k].used, n_enfile);
+            R[k].cap = R[k].used;
         } else if (n_accept_err++ % 1000 == 0) {
             fprintf(stderr, "accept: %s (%lu so far)\n", strerror(-res), n_accept_err);
         }
-        if (!(cqe->flags & IORING_CQE_F_MORE)) arm_accept((unsigned)u);
         return;
+    }
 
     case UD_RECV: {
         conn_t *c = &conns[slot];
@@ -764,7 +778,7 @@ static int ring_create(unsigned k) {
     uint32_t n = ring_tbl;
     r = io_uring_register_files_sparse(&g->ring, n);
     /* The kernel may cap the table below RLIMIT_NOFILE; halve until it fits. */
-    while (r < 0 && n > 1024) { n /= 2; r = io_uring_register_files_sparse(&g->ring, n); }
+    while (r < 0 && n > TBL_MIN) { n /= 2; r = io_uring_register_files_sparse(&g->ring, n); }
     if (r < 0) {
         fprintf(stderr, "ring %u: register_files_sparse(%u): %s\n", k, n, strerror(-r));
         io_uring_queue_exit(&g->ring);
@@ -839,6 +853,63 @@ static void wait_rings(void) {
         }
         eventfds_enable(0);
     }
+}
+
+/* ---------------------------------------------------------------- accepts
+ * Bounded one-shot accept_direct (IORING_FILE_INDEX_ALLOC): at most
+ * ACC_PER_LISTEN in flight per listener, each posted on the lowest ring whose
+ * table still has room for it: used + accepts in flight + ACC_MARGIN <= cap.
+ * So the kernel can never be asked to accept into a full table (it would
+ * accept the connection and then drop it with ENFILE). When no ring has room
+ * the next ring is created, here, between passes; with MAX_RINGS full,
+ * connections wait in the listen backlogs until slots are closed. Accepts
+ * are never cancelled. */
+
+static int accept_ring(void) {
+    for (int k = 0; k < nrings; k++) {
+        const uring_t *g = &R[k];
+        if (g->used + g->acc_inflight + 1 + ACC_MARGIN <= g->cap) return k;
+    }
+    if (nrings < MAX_RINGS && !ring_create_failed) {
+        unsigned k = (unsigned)nrings;
+        uint32_t open = 0;
+        for (int j = 0; j < nrings; j++) open += R[j].used;
+        if (ring_create(k) == 0) {
+            fprintf(stderr, "ring %u up: fixed files %u (%u slots taken on rings 0-%u)\n", k, R[k].tbl, open, k - 1);
+            return (int)k;
+        }
+        ring_create_failed = 1;
+        fprintf(stderr, "ring %u: not created; staying at %d ring(s)\n", k, nrings);
+    }
+    return -1;
+}
+
+static void post_accept(unsigned k, unsigned l) {
+    struct io_uring_sqe *s = get_sqe(k);
+    io_uring_prep_accept_direct(s, listen_fds[l], NULL, NULL, 0, IORING_FILE_INDEX_ALLOC);
+    io_uring_sqe_set_data64(s, mkud(UD_ACCEPT, l, 0));
+    R[k].acc_inflight++; lst_inflight[l]++; acc_total++;
+}
+
+/* Top every listener back up to ACC_PER_LISTEN, one accept per listener per
+ * round (starting at a rotating listener), so scarce room is shared out
+ * evenly instead of going to listener 0. */
+static void accept_refill(void) {
+    if (acc_total == NLISTEN * ACC_PER_LISTEN) return;
+    for (;;) {
+        int posted = 0;
+        for (unsigned i = 0; i < NLISTEN; i++) {
+            unsigned l = (acc_rr + i) % NLISTEN;
+            if (lst_inflight[l] >= ACC_PER_LISTEN) continue;
+            int k = accept_ring();
+            if (k < 0) goto out;
+            post_accept((unsigned)k, l);
+            posted = 1;
+        }
+        if (!posted) break;
+    }
+out:
+    acc_rr = (acc_rr + 1) % NLISTEN;
 }
 
 /* One line of counters on stderr: on SIGUSR1, and on SIGTERM/SIGINT just
@@ -1326,14 +1397,15 @@ int main(int argc, char **argv) {
     getrlimit(RLIMIT_NOFILE, &rl);
     rl.rlim_cur = rl.rlim_max;
     setrlimit(RLIMIT_NOFILE, &rl);
+    getrlimit(RLIMIT_NOFILE, &rl);
     /* One fixed-file slot per connection, and each k6 user holds one connection,
      * so each ring's table is as large as the kernel allows: <= the soft
      * RLIMIT_NOFILE (just raised to the hard limit) and <= RING_TBL_MAX (the
      * local-index width of a global slot). conns[] and dirty[] are indexed by
      * global slot and sized for MAX_RINGS full tables; untouched pages cost no
      * resident memory. */
-    ring_tbl = rl.rlim_max == RLIM_INFINITY || rl.rlim_max > RING_TBL_MAX ? RING_TBL_MAX : (uint32_t)rl.rlim_max;
-    if (ring_tbl < 1024) ring_tbl = 1024;
+    ring_tbl = rl.rlim_cur == RLIM_INFINITY || rl.rlim_cur > RING_TBL_MAX ? RING_TBL_MAX : (uint32_t)rl.rlim_cur;
+    if (ring_tbl < TBL_MIN) ring_tbl = TBL_MIN;
     nconns = (uint32_t)MAX_RINGS << RING_SHIFT;
 
     char err[512] = {0};
@@ -1355,9 +1427,10 @@ int main(int argc, char **argv) {
     ring_flags = IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_DEFER_TASKRUN | IORING_SETUP_COOP_TASKRUN |
                  IORING_SETUP_TASKRUN_FLAG | IORING_SETUP_CQSIZE;
     if (ring_create(0) < 0) return 1;
-    fprintf(stderr, "listening on %s:%s (%d SO_REUSEPORT listeners, fixed files %u)\n", host, port, NLISTEN, R[0].tbl);
+    fprintf(stderr, "listening on %s:%s (%d SO_REUSEPORT listeners, fixed files %u per ring, up to %d rings)\n",
+            host, port, NLISTEN, R[0].tbl, MAX_RINGS);
 
-    for (unsigned l = 0; l < NLISTEN; l++) arm_accept(l);
+    accept_refill();
     for (;;) {
         if (nrings == 1) {
             /* One ring (below one full table of connections): as before, one
@@ -1407,6 +1480,7 @@ int main(int argc, char **argv) {
         nwspans = 0;
         for (uint32_t i = 0; i < ndirty; i++) flush_conn(dirty[i]);
         ndirty = 0;
+        accept_refill();                  /* may create the next ring: never inside a batch */
         for (int k = 0; k < nrings; k++)
             if (io_uring_sq_ready(&R[k].ring)) io_uring_submit(&R[k].ring);
         maybe_print_plan(last_plan, sizeof last_plan);
