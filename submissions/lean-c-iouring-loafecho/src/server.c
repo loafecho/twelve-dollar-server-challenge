@@ -665,15 +665,16 @@ static void on_cqe(unsigned k, struct io_uring_cqe *cqe) {
 
 /* ------------------------------------------------------------------ setup */
 
-static void setup_bufring(void) {
-    uring_t *g = &R[0];
+/* Provided-buffer ring (bgid 0) of ring k, or the per-connection fallback. */
+static void setup_bufring(unsigned k) {
+    uring_t *g = &R[k];
     size_t sz = (size_t)NBUFS * RECV_BUF_SZ;
     g->bufbase = mmap(NULL, sz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (g->bufbase == MAP_FAILED) { g->bufbase = NULL; goto fallback; }
     int ret = 0;
     g->br = io_uring_setup_buf_ring(&g->ring, NBUFS, 0, 0, &ret);
     if (g->br) {
-        fprintf(stderr, "recv: provided buffer ring (%d x %d B)\n", NBUFS, RECV_BUF_SZ);
+        fprintf(stderr, "recv: provided buffer ring (%d x %d B) on ring %u\n", NBUFS, RECV_BUF_SZ, k);
     } else if (ret == -EINVAL) {
         /* Retry once with a nonzero reserved field: some Ubuntu 6.8 kernels
          * (Launchpad #2162843) invert the "resv must be zero" check and
@@ -691,14 +692,14 @@ static void setup_bufring(void) {
             if (ret == 0) {
                 g->br = m;
                 io_uring_buf_ring_init(g->br);
-                fprintf(stderr, "recv: provided buffer ring (%d x %d B) after EINVAL retry with resv!=0 "
-                        "(Launchpad #2162843 workaround)\n", NBUFS, RECV_BUF_SZ);
+                fprintf(stderr, "recv: provided buffer ring (%d x %d B) on ring %u after EINVAL retry with resv!=0 "
+                        "(Launchpad #2162843 workaround)\n", NBUFS, RECV_BUF_SZ, k);
             } else munmap(m, rsz);
         }
     }
     if (!g->br) {
-        fprintf(stderr, "recv: buffer ring unavailable (%s); falling back to per-connection %d B buffers\n",
-                strerror(-ret), RECV_BUF_SZ);
+        fprintf(stderr, "recv: buffer ring unavailable on ring %u (%s); falling back to per-connection %d B buffers\n",
+                k, strerror(-ret), RECV_BUF_SZ);
         munmap(g->bufbase, sz); g->bufbase = NULL;
         goto fallback;
     }
@@ -1185,7 +1186,7 @@ int main(int argc, char **argv) {
     scratch = malloc(SCRATCH_CAP);
     bodybuf = malloc(MAX_BODY);
     if (!conns || !dirty || !scratch || !bodybuf) { fprintf(stderr, "out of memory\n"); return 1; }
-    setup_bufring();
+    setup_bufring(0);
     fprintf(stderr, "listening on %s:%s (fixed files %u)\n", host, port, nconns);
 
     arm_accept();
